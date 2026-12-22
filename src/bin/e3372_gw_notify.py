@@ -4,6 +4,7 @@ import fcntl
 import ipaddress
 import json
 import os
+import re
 import subprocess
 import sys
 import syslog
@@ -80,21 +81,57 @@ def valid_ip(addr):
         return ""
 
 
-def kill_gateway_states(gw_addr):
-    ip = valid_ip(gw_addr)
-    if not ip:
-        return
+def find_failover_rule_labels(backup_if):
+    if not backup_if:
+        return []
     res = subprocess.run(
-        [PFCTL_BIN, "-k", "gateway", "-k", ip],
+        [PFCTL_BIN, "-sr"],
         capture_output=True,
         text=True,
         timeout=10,
     )
-    info = (res.stderr or res.stdout or "").strip().replace("\n", "; ")
-    if res.returncode == 0:
-        syslog.syslog(syslog.LOG_NOTICE, f"Cleared stale pf states for gateway {ip}: {info or 'ok'}")
-    else:
-        syslog.syslog(syslog.LOG_WARNING, f"Failed to clear pf states for gateway {ip}: {info}")
+    if res.returncode != 0:
+        return []
+    pat = re.compile(
+        r'^pass\s+in\b.*\broute-to\s+\(\s*'
+        + re.escape(backup_if)
+        + r'\b.*\blabel\s+"([^"]+)"'
+    )
+    labels = []
+    for line in res.stdout.splitlines():
+        m = pat.search(line.strip())
+        if m and m.group(1) not in labels:
+            labels.append(m.group(1))
+    return labels
+
+
+def kill_gateway_states(gw_addr, labels=None):
+    ip = valid_ip(gw_addr)
+    if ip:
+        res = subprocess.run(
+            [PFCTL_BIN, "-k", "gateway", "-k", ip],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        info = (res.stderr or res.stdout or "").strip().replace("\n", "; ")
+        if res.returncode == 0:
+            syslog.syslog(syslog.LOG_NOTICE, f"Cleared stale pf states for gateway {ip}: {info or 'ok'}")
+        else:
+            syslog.syslog(syslog.LOG_WARNING, f"Failed to clear pf states for gateway {ip}: {info}")
+
+    for label in labels or []:
+        res = subprocess.run(
+            [PFCTL_BIN, "-k", "label", "-k", label],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        info = (res.stderr or res.stdout or "").strip().replace("\n", "; ")
+        if res.returncode == 0:
+            syslog.syslog(syslog.LOG_NOTICE, f"Cleared stale pf states for rule label {label}: {info or 'ok'}")
+        else:
+            syslog.syslog(syslog.LOG_WARNING, f"Failed to clear pf states for rule label {label}: {info}")
 
 
 def send_alert(recipient, message, dry_run=False):
@@ -117,7 +154,9 @@ def main():
     )
     parser.add_argument("--primary-gw", default="WAN_GW", help="Primary gateway name (default: WAN_GW)")
     parser.add_argument("--backup-gw", default="LTE_DHCP", help="Backup gateway name (default: LTE_DHCP)")
+    parser.add_argument("--backup-if", default="ue0", help="Backup OS interface name for pf route-to check (default: ue0)")
     parser.add_argument("--confirm-sec", type=float, default=8.0, help="Confirmation delay in seconds before sending SMS (default: 8.0)")
+    parser.add_argument("--route-wait-sec", type=float, default=25.0, help="Max seconds to wait for pf route-to switch to backup-if before clearing states (default: 25.0)")
     parser.add_argument("--max-per-day", type=int, default=10, help="Maximum alert SMS per day (default: 10)")
     parser.add_argument("--init", action="store_true", help="Initialize state file without sending SMS")
     parser.add_argument("--dry-run", action="store_true", help="Print alert SMS without sending or saving state")
@@ -171,21 +210,42 @@ def main():
                 print(f"NO_CHANGE: {args.primary_gw}={cur_state} ({known_gw_addr or '-'})")
             return
 
-        # On up -> down, wait briefly for pf reload then clear stale route-to states
-        # pointing at the dead gateway (handles DHCP interfaces that drop their IP on link-down).
-        remaining_confirm = args.confirm_sec
+        # On up -> down, wait until pf rules actually switch route-to to backup_if
+        # before clearing stale states (prevents race where states re-bind to dead/0.0.0.0 primary).
+        confirm_deadline = time.monotonic() + max(0.0, args.confirm_sec)
         if cur_state == "down" and not args.dry_run:
-            pre_wait = min(2.0, max(0.0, remaining_confirm))
-            if pre_wait > 0:
-                time.sleep(pre_wait)
-                remaining_confirm -= pre_wait
+            route_deadline = time.monotonic() + max(2.0, args.route_wait_sec)
+            matched_labels = []
+            while True:
+                matched_labels = find_failover_rule_labels(args.backup_if)
+                if matched_labels:
+                    break
+                if time.monotonic() >= route_deadline:
+                    break
+                time.sleep(1.0)
+                gws_check = get_gateways_status()
+                if args.primary_gw in gws_check and classify_gw_state(gws_check[args.primary_gw]) != "down":
+                    syslog.syslog(
+                        syslog.LOG_NOTICE,
+                        f"Ignored brief flap on {args.primary_gw} before pf failover completed",
+                    )
+                    return
+
             gws_check = get_gateways_status()
             if args.primary_gw in gws_check and classify_gw_state(gws_check[args.primary_gw]) == "down":
-                kill_gateway_states(known_gw_addr)
+                if matched_labels:
+                    kill_gateway_states(known_gw_addr, matched_labels)
+                else:
+                    syslog.syslog(
+                        syslog.LOG_WARNING,
+                        f"pf route-to ({args.backup_if}) not active after {args.route_wait_sec:.0f}s; skipping state clear",
+                    )
 
         # Wait remaining confirmation window to filter out transient monitor flaps
+        remaining_confirm = confirm_deadline - time.monotonic()
         if remaining_confirm > 0 and not args.dry_run:
             time.sleep(remaining_confirm)
+        if not args.dry_run:
             gws = get_gateways_status()
             if args.primary_gw not in gws:
                 return
