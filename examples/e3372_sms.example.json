@@ -1,0 +1,9 @@
+{
+  "port": "/dev/cuaU0.0",
+  "forward_to": "+421900123456",
+  "local_log_path": "/var/db/e3372_local_sms.jsonl",
+  "max_chars": 160,
+  "max_per_day": 20,
+  "delete_after_forward": true,
+  "delete_skipped": true
+}

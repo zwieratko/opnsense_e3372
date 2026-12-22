@@ -1,0 +1,13 @@
+# Private / runtime configuration (never commit!)
+e3372_sms.json
+*local_sms.jsonl
+*sms_fwd_state.json
+*.jsonl
+config*.xml
+.deploy.env
+
+# Python / OS artifacts
+__pycache__/
+*.py[cod]
+.DS_Store
+._*

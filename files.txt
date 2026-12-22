@@ -1,0 +1,8 @@
+# Deployment manifest for OPNsense (used by deploy.sh)
+# Format: <mode> <owner:group> <repo_src> <opnsense_dest>
+0700 root:wheel src/bin/e3372_sms_forward.py /usr/local/bin/e3372_sms_forward.py
+0700 root:wheel src/bin/e3372_sms_send.py /usr/local/bin/e3372_sms_send.py
+0700 root:wheel src/bin/e3372_status.py /usr/local/bin/e3372_status.py
+0700 root:wheel src/bin/sms-send /usr/local/bin/sms-send
+0700 root:wheel src/bin/modem-status /usr/local/bin/modem-status
+0644 root:wheel src/opnsense/service/conf/actions.d/actions_e3372sms.conf /usr/local/opnsense/service/conf/actions.d/actions_e3372sms.conf
