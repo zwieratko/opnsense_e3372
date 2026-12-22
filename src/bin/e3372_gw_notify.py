@@ -1,6 +1,7 @@
 #!/usr/local/bin/python3
 import argparse
 import fcntl
+import ipaddress
 import json
 import os
 import subprocess
@@ -14,6 +15,7 @@ STATE_PATH = "/var/db/e3372_gw_notify_state.json"
 LOCK_PATH = "/var/run/e3372_gw_notify.lock"
 SMS_SEND_BIN = "/usr/local/bin/sms-send"
 CONFIGCTL_BIN = "/usr/local/sbin/configctl"
+PFCTL_BIN = "/sbin/pfctl"
 
 
 def get_gateways_status():
@@ -69,6 +71,32 @@ def format_duration(seconds):
     return f"{hrs}h {mins}m"
 
 
+def valid_ip(addr):
+    if not addr:
+        return ""
+    try:
+        return str(ipaddress.ip_address(str(addr).strip()))
+    except ValueError:
+        return ""
+
+
+def kill_gateway_states(gw_addr):
+    ip = valid_ip(gw_addr)
+    if not ip:
+        return
+    res = subprocess.run(
+        [PFCTL_BIN, "-k", "gateway", "-k", ip],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    info = (res.stderr or res.stdout or "").strip().replace("\n", "; ")
+    if res.returncode == 0:
+        syslog.syslog(syslog.LOG_NOTICE, f"Vycistene stare pf stavy pre branu {ip}: {info or 'ok'}")
+    else:
+        syslog.syslog(syslog.LOG_WARNING, f"Zlyhalo cistenie pf stavov pre branu {ip}: {info}")
+
+
 def send_alert(recipient, message, dry_run=False):
     cmd = [SMS_SEND_BIN]
     if dry_run:
@@ -109,6 +137,7 @@ def main():
             return
 
         cur_state = classify_gw_state(gws[args.primary_gw])
+        cur_gw_addr = valid_ip(gws[args.primary_gw].get("address"))
         now_ts = time.time()
         today = date.today().isoformat()
         state = load_state()
@@ -117,26 +146,46 @@ def main():
             new_state = {
                 "gw": args.primary_gw,
                 "state": cur_state,
+                "gw_addr": cur_gw_addr,
                 "changed_at": now_ts,
                 "sms_date": today,
                 "sms_count": 0,
             }
             if not args.dry_run:
                 save_state(new_state)
-            syslog.syslog(syslog.LOG_NOTICE, f"Inicializovany stav {args.primary_gw}: {cur_state}")
+            syslog.syslog(
+                syslog.LOG_NOTICE,
+                f"Inicializovany stav {args.primary_gw}: {cur_state} ({cur_gw_addr or '-'})",
+            )
             if args.init or args.dry_run:
-                print(f"INIT: {args.primary_gw}={cur_state}")
+                print(f"INIT: {args.primary_gw}={cur_state} ({cur_gw_addr or '-'})")
             return
 
         prev_state = state.get("state", "up")
+        known_gw_addr = cur_gw_addr or valid_ip(state.get("gw_addr"))
         if cur_state == prev_state:
+            if cur_gw_addr and cur_gw_addr != state.get("gw_addr") and not args.dry_run:
+                state["gw_addr"] = cur_gw_addr
+                save_state(state)
             if args.dry_run:
-                print(f"NO_CHANGE: {args.primary_gw}={cur_state}")
+                print(f"NO_CHANGE: {args.primary_gw}={cur_state} ({known_gw_addr or '-'})")
             return
 
-        # Wait briefly to filter out transient monitor flaps
-        if args.confirm_sec > 0 and not args.dry_run:
-            time.sleep(args.confirm_sec)
+        # On up -> down, wait briefly for pf reload then clear stale route-to states
+        # pointing at the dead gateway (handles DHCP interfaces that drop their IP on link-down).
+        remaining_confirm = args.confirm_sec
+        if cur_state == "down" and not args.dry_run:
+            pre_wait = min(2.0, max(0.0, remaining_confirm))
+            if pre_wait > 0:
+                time.sleep(pre_wait)
+                remaining_confirm -= pre_wait
+            gws_check = get_gateways_status()
+            if args.primary_gw in gws_check and classify_gw_state(gws_check[args.primary_gw]) == "down":
+                kill_gateway_states(known_gw_addr)
+
+        # Wait remaining confirmation window to filter out transient monitor flaps
+        if remaining_confirm > 0 and not args.dry_run:
+            time.sleep(remaining_confirm)
             gws = get_gateways_status()
             if args.primary_gw not in gws:
                 return
@@ -148,6 +197,7 @@ def main():
                 )
                 return
             cur_state = confirmed_state
+            cur_gw_addr = valid_ip(gws[args.primary_gw].get("address")) or known_gw_addr
             now_ts = time.time()
 
         sms_count = state.get("sms_count", 0) if state.get("sms_date") == today else 0
@@ -180,6 +230,7 @@ def main():
                 {
                     "gw": args.primary_gw,
                     "state": cur_state,
+                    "gw_addr": cur_gw_addr or known_gw_addr,
                     "changed_at": now_ts,
                     "sms_date": today,
                     "sms_count": sms_count,
