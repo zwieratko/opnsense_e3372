@@ -17,11 +17,11 @@ NOISE_IGNORE = ("^RSSI:", "^MODE:", "^DSFLOWRPT:", "^NDISSTAT:", "^BOOT:", "+CMT
 END_MARKERS = ("OK", "ERROR")
 
 REG_MAP = {
-    "0": "Neregistrovaný (nehľadá)",
-    "1": "Domáca sieť",
-    "2": "Hľadá sieť",
-    "3": "Registrácia odmietnutá",
-    "4": "Neznámy stav",
+    "0": "Not registered (not searching)",
+    "1": "Home network",
+    "2": "Searching",
+    "3": "Registration denied",
+    "4": "Unknown",
     "5": "Roaming",
 }
 
@@ -37,11 +37,11 @@ ACT_MAP = {
 }
 
 RATING_LABELS = {
-    1: "veľmi slabé",
-    2: "slabé",
-    3: "stredné",
-    4: "dobré",
-    5: "excelentné",
+    1: "very poor",
+    2: "poor",
+    3: "fair",
+    4: "good",
+    5: "excellent",
 }
 
 
@@ -75,10 +75,10 @@ def at_query(fd, cmd, timeout=5.0):
         if non_noise and is_final_line(non_noise[-1]):
             break
     else:
-        raise TimeoutError(f"Timeout pre {cmd}")
+        raise TimeoutError(f"Timeout for {cmd}")
 
     if non_noise[-1] != "OK":
-        raise RuntimeError(f"Chyba pre {cmd}: {non_noise}")
+        raise RuntimeError(f"Modem error for {cmd}: {non_noise}")
     return [ln for ln in non_noise[:-1] if ln != cmd]
 
 
@@ -93,7 +93,7 @@ def parse_cpin(lines):
     for ln in lines or []:
         if ln.startswith("+CPIN:"):
             return ln.split(":", 1)[1].strip()
-    return "neznámy"
+    return "unknown"
 
 
 def parse_creg(lines):
@@ -102,8 +102,8 @@ def parse_creg(lines):
             parts = [p.strip() for p in ln.split(":", 1)[1].split(",")]
             if len(parts) >= 2:
                 stat = parts[1]
-                return REG_MAP.get(stat, f"Neznámy ({stat})")
-    return "neznámy"
+                return REG_MAP.get(stat, f"Unknown ({stat})")
+    return "unknown"
 
 
 def parse_cops(lines):
@@ -114,10 +114,10 @@ def parse_cops(lines):
                 cols = [c.strip() for c in next(csv.reader([rest]))]
             except Exception:
                 continue
-            oper = cols[2] if len(cols) >= 3 and cols[2] else "neznámy"
-            act = ACT_MAP.get(cols[3], f"AcT {cols[3]}") if len(cols) >= 4 else "neznámy"
+            oper = cols[2] if len(cols) >= 3 and cols[2] else "unknown"
+            act = ACT_MAP.get(cols[3], f"AcT {cols[3]}") if len(cols) >= 4 else "unknown"
             return oper, act
-    return "neznámy", "neznámy"
+    return "unknown", "unknown"
 
 
 def parse_hcsq(lines):
@@ -293,7 +293,7 @@ def format_metric(label, raws, converter, unit, thresholds, fmt):
         if val is not None:
             valid.append((r, val, bound))
     if not valid:
-        print(f"{label:<10} neznáme")
+        print(f"{label:<10} unknown")
         return
 
     r_vals = [x[0] for x in valid]
@@ -318,9 +318,9 @@ def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-    parser = argparse.ArgumentParser(description="Diagnostika signálu a stavu Huawei E3372")
-    parser.add_argument("-n", "--samples", type=int, default=3, help="Počet meraní signálu (1-10, predvolené 3)")
-    parser.add_argument("-i", "--interval", type=float, default=1.0, help="Pauza medzi meraniami v s (predvolené 1.0)")
+    parser = argparse.ArgumentParser(description="Huawei E3372 modem status and signal diagnostics")
+    parser.add_argument("-n", "--samples", type=int, default=3, help="Number of signal samples (1-10, default 3)")
+    parser.add_argument("-i", "--interval", type=float, default=1.0, help="Delay between samples in seconds (default 1.0)")
     args = parser.parse_args()
 
     samples = max(1, min(10, args.samples))
@@ -369,27 +369,27 @@ def main():
     if hcsq_mode == "LTE":
         net_type = "LTE (4G)"
     elif hcsq_mode == "NOSERVICE":
-        net_type = "Bez služby"
+        net_type = "No service"
 
-    print(f"{'Operátor:':<12} {oper}")
-    print(f"{'Typ siete:':<12} {net_type}")
-    print(f"{'SIM stav:':<12} {cpin}")
-    print(f"{'Registr.:':<12} {creg}")
+    print(f"{'Operator:':<14} {oper}")
+    print(f"{'Network:':<14} {net_type}")
+    print(f"{'SIM status:':<14} {cpin}")
+    print(f"{'Registration:':<14} {creg}")
     if ndis:
-        print(f"{'Dáta:':<12} Pripojené ({', '.join(ndis)})")
+        print(f"{'Data:':<14} Connected ({', '.join(ndis)})")
         if dhcp and dhcp["ip"]:
             mask_part = f" / {dhcp['mask']} (/{dhcp['prefix']})" if dhcp["mask"] and dhcp["prefix"] is not None else ""
-            print(f"{'IP / Maska:':<12} {dhcp['ip']}{mask_part}")
+            print(f"{'IP / Mask:':<14} {dhcp['ip']}{mask_part}")
             if dhcp["gw"]:
-                print(f"{'Brána:':<12} {dhcp['gw']}")
+                print(f"{'Gateway:':<14} {dhcp['gw']}")
             if dhcp["dns"]:
-                print(f"{'DNS:':<12} {', '.join(dhcp['dns'])}")
+                print(f"{'DNS:':<14} {', '.join(dhcp['dns'])}")
     else:
-        print(f"{'Dáta:':<12} Odpojené")
-    print(f"{'SMS pamäť:':<12} SM {sm_stat}, ME {me_stat}")
+        print(f"{'Data:':<14} Disconnected")
+    print(f"{'SMS storage:':<14} SM {sm_stat}, ME {me_stat}")
 
-    plural = "meranie" if samples == 1 else ("merania" if samples in (2, 3, 4) else "meraní")
-    print(f"\nKvalita signálu ({samples} {plural}):")
+    plural = "sample" if samples == 1 else "samples"
+    print(f"\nSignal quality ({samples} {plural}):")
 
     fmt_int = lambda v: f"{int(round(v))}"
     fmt_dec = lambda v: f"{v:.1f}"
@@ -410,7 +410,7 @@ def main():
     elif hcsq_mode == "GSM":
         format_metric("RSSI:", col(0), conv_dbm_121, "dBm", (-65, -75, -85, -95), fmt_int)
     elif hcsq_mode == "NOSERVICE":
-        print("Žiadny signál (NOSERVICE).")
+        print("No signal (NOSERVICE).")
 
     format_metric("CSQ:", csq_samples, conv_csq, "dBm", (-73, -83, -93, -101), fmt_int)
 

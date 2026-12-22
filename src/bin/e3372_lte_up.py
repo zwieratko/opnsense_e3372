@@ -66,53 +66,53 @@ def wait_for_registration(fd, timeout):
 
 def format_dhcp_info(dhcp):
     if not dhcp or not dhcp.get("ip"):
-        return "bez IP"
+        return "no IP"
     prefix = f"/{dhcp['prefix']}" if dhcp.get("prefix") is not None else ""
-    gw = f", brana {dhcp['gw']}" if dhcp.get("gw") else ""
+    gw = f", gw {dhcp['gw']}" if dhcp.get("gw") else ""
     return f"{dhcp['ip']}{prefix}{gw}"
 
 
 def main():
     syslog.openlog("e3372-lte")
     parser = argparse.ArgumentParser(
-        description="Inicializacia a kontrola LTE datovej relacie Huawei E3372"
+        description="Initialize and ensure Huawei E3372 LTE NCM data session"
     )
-    parser.add_argument("--apn", help="APN operatora (predvolene z configu alebo 'internet')")
+    parser.add_argument("--apn", help="Carrier APN (default: config 'apn' or 'internet')")
     parser.add_argument(
         "--wait-device",
         type=float,
         default=0.0,
-        help="Cakat na /dev/cuaU0.0 (a --wait-if) max N sekund (predvolene 0)",
+        help="Wait up to N seconds for modem device and --wait-if (default: 0)",
     )
     parser.add_argument(
         "--wait-if",
         default="ue0",
-        help="Nazov sietoveho rozhrania modemu pri cakani (predvolene ue0, prazdne=nekontrolovat)",
+        help="Network interface to wait for (default: ue0, empty to skip)",
     )
     parser.add_argument(
         "--wait-reg",
         type=float,
         default=10.0,
-        help="Cakat na registraciu v sieti max N sekund (predvolene 10)",
+        help="Wait up to N seconds for network registration (default: 10)",
     )
     parser.add_argument(
         "--dial-timeout",
         type=float,
         default=15.0,
-        help="Cakat na nadviazanie datovej relacie max N sekund (predvolene 15)",
+        help="Wait up to N seconds for LTE data session activation (default: 15)",
     )
     parser.add_argument(
         "--reconfigure-if",
         default="",
-        help="Volitelny OPNsense identifikator rozhrania (napr. opt2) pre configctl interface reconfigure po novom pripojeni",
+        help="Optional OPNsense interface ID (e.g. opt2) to reconfigure after reconnecting",
     )
     parser.add_argument(
         "--soft-missing",
         action="store_true",
-        help="Ak modem nie je pripojeny, zalogovat varovanie a skoncit s kodom 0 (vhodne pre early boot)",
+        help="Log a warning and exit 0 if modem is not present (for early boot)",
     )
-    parser.add_argument("--dry-run", action="store_true", help="Len overit stav, nevytacat")
-    parser.add_argument("--quiet", action="store_true", help="Nevypisovat stav ak je relacia uz pripojena")
+    parser.add_argument("--dry-run", action="store_true", help="Check session status without dialing")
+    parser.add_argument("--quiet", action="store_true", help="Suppress stdout output when session is already active")
     args = parser.parse_args()
 
     with open(fwd.CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -121,12 +121,12 @@ def main():
     port = cfg["port"]
     apn = (args.apn or cfg.get("apn") or "internet").strip()
     if not apn or any(c in apn for c in ('"', "\r", "\n")):
-        raise ValueError(f"Neplatne APN: {apn!r}")
+        raise ValueError(f"Invalid APN: {apn!r}")
 
     if not wait_for_device(port, args.wait_if, args.wait_device):
-        msg = f"Modem nie je dostupny ({port} / {args.wait_if or '-'})"
+        msg = f"Modem device not available ({port} / {args.wait_if or '-'})"
         if args.soft_missing:
-            syslog.syslog(syslog.LOG_WARNING, f"{msg}, preskakujem LTE inicializaciu")
+            syslog.syslog(syslog.LOG_WARNING, f"{msg}, skipping LTE initialization")
             if not args.quiet:
                 print(f"WARN: {msg}")
             return
@@ -152,17 +152,17 @@ def main():
             dhcp = st.parse_dhcp(st.safe_query(fd, "AT^DHCP?"))
             if dhcp and dhcp.get("ip"):
                 if not args.quiet:
-                    print(f"OK: LTE uz pripojene ({format_dhcp_info(dhcp)})")
+                    print(f"OK: LTE already connected ({format_dhcp_info(dhcp)})")
                 return
 
         if args.dry_run:
-            print("DRY-RUN: LTE relacia nie je pripojena, spustilo by sa AT^NDISDUP")
+            print("DRY-RUN: LTE session is disconnected, would run AT^NDISDUP")
             return
 
         if not wait_for_registration(fd, args.wait_reg):
-            raise RuntimeError("Modem nie je zaregistrovany v sieti (CPIN/CREG/CEREG)")
+            raise RuntimeError("Modem is not registered on network (CPIN/CREG/CEREG)")
 
-        syslog.syslog(syslog.LOG_NOTICE, f"Spustam LTE datovu relaciu (APN={apn})")
+        syslog.syslog(syslog.LOG_NOTICE, f"Starting LTE data session (APN={apn})")
         st.at_query(fd, f'AT^NDISDUP=1,1,"{apn}"', timeout=10.0)
 
         dial_deadline = time.monotonic() + max(1.0, args.dial_timeout)
@@ -175,18 +175,18 @@ def main():
                     break
             time.sleep(1.0)
         else:
-            raise TimeoutError("Timeout pri cakani na aktivaciu LTE relacie (AT^NDISSTATQRY/AT^DHCP)")
+            raise TimeoutError("Timeout waiting for LTE session activation (AT^NDISSTATQRY/AT^DHCP)")
     finally:
         os.close(fd)
 
     info = format_dhcp_info(dhcp)
-    syslog.syslog(syslog.LOG_NOTICE, f"LTE datova relacia aktivna: {info}")
-    print(f"OK: LTE pripojene ({info})")
+    syslog.syslog(syslog.LOG_NOTICE, f"LTE data session active: {info}")
+    print(f"OK: LTE connected ({info})")
 
     if reconnected and args.reconfigure_if:
         syslog.syslog(
             syslog.LOG_NOTICE,
-            f"Obnovujem OPNsense rozhranie {args.reconfigure_if} po novom LTE pripojeni",
+            f"Reconfiguring OPNsense interface {args.reconfigure_if} after LTE reconnect",
         )
         subprocess.run(
             ["/usr/local/sbin/configctl", "interface", "reconfigure", args.reconfigure_if],
@@ -199,6 +199,6 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        syslog.syslog(syslog.LOG_ERR, f"Chyba LTE inicializacie: {exc}")
+        syslog.syslog(syslog.LOG_ERR, f"LTE initialization error: {exc}")
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)

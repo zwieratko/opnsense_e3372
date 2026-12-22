@@ -79,10 +79,10 @@ def at_cmd(fd, cmd, timeout=5.0):
         if non_noise and is_final_line(non_noise[-1]):
             break
     else:
-        raise TimeoutError(f"Timeout pri cakani na odpoved pre {cmd}")
+        raise TimeoutError(f"Timeout waiting for response to {cmd}")
 
     if non_noise[-1] != "OK":
-        raise RuntimeError(f"Chyba modemu pre {cmd}: {non_noise}")
+        raise RuntimeError(f"Modem error for {cmd}: {non_noise}")
     return [ln for ln in non_noise[:-1] if ln != cmd]
 
 
@@ -98,7 +98,7 @@ def sanitize_gsm_text(text, max_len=155):
     s = re.sub(r"[\x00-\x1f\x7f]+", " ", s)
     s = " ".join(s.split())
     if not s:
-        s = "(prazdna sprava)"
+        s = "(empty message)"
     if len(s) > max_len:
         if max_len > 3:
             s = s[: max_len - 3].rstrip() + "..."
@@ -108,7 +108,7 @@ def sanitize_gsm_text(text, max_len=155):
 
 
 def compose_sms_text(sender, body, max_len=160):
-    prefix = f"Od {sanitize_gsm_text(sender, 24)}: "
+    prefix = f"From {sanitize_gsm_text(sender, 24)}: "
     avail = max(1, max_len - len(prefix))
     return prefix + sanitize_gsm_text(body, avail)
 
@@ -116,7 +116,7 @@ def compose_sms_text(sender, body, max_len=160):
 def send_sms(fd, recipient, text, timeout=25.0):
     recipient = recipient.strip()
     if not re.fullmatch(r"\+?[0-9]{3,20}", recipient):
-        raise ValueError(f"Neplatne cielove cislo: {recipient}")
+        raise ValueError(f"Invalid recipient number: {recipient}")
 
     termios.tcflush(fd, termios.TCIFLUSH)
     os.write(fd, f'AT+CMGS="{recipient}"\r'.encode("ascii"))
@@ -139,10 +139,10 @@ def send_sms(fd, recipient, text, timeout=25.0):
         lines = [ln.strip() for ln in buf.decode("latin-1", errors="replace").splitlines()]
         non_noise = [ln for ln in lines if ln and not ln.startswith(NOISE_PREFIXES)]
         if non_noise and is_final_line(non_noise[-1]):
-            raise RuntimeError(f"Modem odmietol AT+CMGS: {non_noise}")
+            raise RuntimeError(f"Modem rejected AT+CMGS: {non_noise}")
     else:
         os.write(fd, b"\x1b")
-        raise TimeoutError("Timeout pri cakani na vyzvu '>' pre AT+CMGS")
+        raise TimeoutError("Timeout waiting for '>' prompt on AT+CMGS")
 
     os.write(fd, text.encode("ascii") + b"\x1a")
     send_deadline = time.monotonic() + timeout
@@ -164,10 +164,10 @@ def send_sms(fd, recipient, text, timeout=25.0):
         if non_noise and is_final_line(non_noise[-1]):
             break
     else:
-        raise TimeoutError("Timeout pri odosielani SMS (AT+CMGS)")
+        raise TimeoutError("Timeout sending SMS (AT+CMGS)")
 
     if non_noise[-1] != "OK" or not any(ln.startswith("+CMGS:") for ln in non_noise):
-        raise RuntimeError(f"Chyba pri odoslani SMS: {non_noise}")
+        raise RuntimeError(f"Failed to send SMS: {non_noise}")
 
 
 def list_incoming_indexes(fd, timeout=8.0, settle=0.35):
@@ -192,7 +192,7 @@ def list_incoming_indexes(fd, timeout=8.0, settle=0.35):
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
         if lines and is_final_line(lines[-1]):
             if lines[-1] != "OK":
-                raise RuntimeError(f"Chyba modemu pre AT+CMGL: {lines[-1]}")
+                raise RuntimeError(f"Modem error for AT+CMGL: {lines[-1]}")
             indexes = []
             seen = set()
             for ln in lines:
@@ -210,7 +210,7 @@ def list_incoming_indexes(fd, timeout=8.0, settle=0.35):
                         seen.add(idx)
                         indexes.append(idx)
             return indexes
-    raise TimeoutError('Timeout pri cakani na odpoved pre AT+CMGL="ALL"')
+    raise TimeoutError('Timeout waiting for AT+CMGL="ALL" response')
 
 
 def split_cmgr_body(clean_after):
@@ -273,14 +273,14 @@ def read_sms(fd, idx, timeout=6.0, settle=0.35, fallback_settle=1.5):
             non_noise = [ln for ln in lines if not ln.startswith(NOISE_PREFIXES)]
             if non_noise and is_final_line(non_noise[-1]) and quiet >= 0.2:
                 if non_noise[-1] != "OK":
-                    raise RuntimeError(f"Chyba modemu pre AT+CMGR={idx}: {non_noise}")
+                    raise RuntimeError(f"Modem error for AT+CMGR={idx}: {non_noise}")
                 return None
             continue
 
         hdr_line = hdr_match.group(0).strip()
         rest = hdr_line.split(":", 1)[1].strip()
         cols = next(csv.reader([rest]))
-        sender = cols[1].strip() if len(cols) > 1 else "neznamy"
+        sender = cols[1].strip() if len(cols) > 1 else "unknown"
         timestamp = cols[3].strip() if len(cols) > 3 else ""
         dcs = int(cols[7].strip()) if len(cols) >= 11 and cols[7].strip().isdigit() else 0
         expected_len = int(cols[10].strip()) if len(cols) >= 11 and cols[10].strip().isdigit() else None
@@ -298,7 +298,7 @@ def read_sms(fd, idx, timeout=6.0, settle=0.35, fallback_settle=1.5):
                 "body": decode_sms_body(raw_body, dcs),
             }
 
-    raise TimeoutError(f"Timeout pri citani SMS #{idx}")
+    raise TimeoutError(f"Timeout reading SMS #{idx}")
 
 
 def append_local_sms(path, sms):
@@ -340,8 +340,14 @@ def save_daily_state(state):
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--dry-run", action="store_true", help="Len vypisat SMS, neposielat a nemazat")
+    parser = argparse.ArgumentParser(
+        description="Forward incoming SMS via Huawei E3372"
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print incoming SMS without forwarding or deleting",
+    )
     args = parser.parse_args()
 
     syslog.openlog("e3372-sms")
@@ -381,38 +387,38 @@ def main():
                 sender_norm = normalize_phone(sms["sender"])
                 if sender_norm and sender_norm == target_norm:
                     if args.dry_run:
-                        print(f"[DRY-RUN -> LOCAL LOG {local_log_path}] {store}#{idx} od {sms['sender']}: {sms['body']!r}")
+                        print(f"[DRY-RUN -> LOCAL LOG {local_log_path}] {store}#{idx} from {sms['sender']}: {sms['body']!r}")
                     else:
                         try:
                             append_local_sms(local_log_path, sms)
                             syslog.syslog(
                                 syslog.LOG_NOTICE,
-                                f"Ulozena SMS {store}#{idx} od {sms['sender']} do {local_log_path}",
+                                f"Archived SMS {store}#{idx} from {sms['sender']} to {local_log_path}",
                             )
                             if delete_skipped:
                                 at_cmd(fd, f"AT+CMGD={idx}")
                         except Exception as exc:
-                            syslog.syslog(syslog.LOG_ERR, f"Zlyhalo ulozenie SMS {store}#{idx}: {exc}")
+                            syslog.syslog(syslog.LOG_ERR, f"Failed to archive SMS {store}#{idx}: {exc}")
                     continue
 
                 out_text = compose_sms_text(sms["sender"], sms["body"], max_chars)
                 if args.dry_run:
-                    print(f"[DRY-RUN -> {target}] ({len(out_text)} znakov) {store}#{idx}: {out_text}")
+                    print(f"[DRY-RUN -> {target}] ({len(out_text)} chars) {store}#{idx}: {out_text}")
                     continue
 
                 if state["count"] >= max_per_day:
-                    syslog.syslog(syslog.LOG_WARNING, f"Dosiahnuty denny limit {max_per_day} SMS, {store}#{idx} caka")
+                    syslog.syslog(syslog.LOG_WARNING, f"Daily limit of {max_per_day} forwarded SMS reached; {store}#{idx} deferred")
                     continue
 
                 try:
                     send_sms(fd, target, out_text)
                     state["count"] += 1
                     save_daily_state(state)
-                    syslog.syslog(syslog.LOG_NOTICE, f"Preposlana SMS {store}#{idx} od {sms['sender']} na {target}")
+                    syslog.syslog(syslog.LOG_NOTICE, f"Forwarded SMS {store}#{idx} from {sms['sender']} to {target}")
                     if delete_after:
                         at_cmd(fd, f"AT+CMGD={idx}")
                 except Exception as exc:
-                    syslog.syslog(syslog.LOG_ERR, f"Zlyhalo preposlanie SMS {store}#{idx}: {exc}")
+                    syslog.syslog(syslog.LOG_ERR, f"Failed to forward SMS {store}#{idx}: {exc}")
     finally:
         os.close(fd)
 
@@ -421,6 +427,6 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        syslog.syslog(syslog.LOG_ERR, f"Chyba skriptu: {exc}")
+        syslog.syslog(syslog.LOG_ERR, f"Script error: {exc}")
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)

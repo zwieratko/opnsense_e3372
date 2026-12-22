@@ -92,9 +92,9 @@ def kill_gateway_states(gw_addr):
     )
     info = (res.stderr or res.stdout or "").strip().replace("\n", "; ")
     if res.returncode == 0:
-        syslog.syslog(syslog.LOG_NOTICE, f"Vycistene stare pf stavy pre branu {ip}: {info or 'ok'}")
+        syslog.syslog(syslog.LOG_NOTICE, f"Cleared stale pf states for gateway {ip}: {info or 'ok'}")
     else:
-        syslog.syslog(syslog.LOG_WARNING, f"Zlyhalo cistenie pf stavov pre branu {ip}: {info}")
+        syslog.syslog(syslog.LOG_WARNING, f"Failed to clear pf states for gateway {ip}: {info}")
 
 
 def send_alert(recipient, message, dry_run=False):
@@ -105,7 +105,7 @@ def send_alert(recipient, message, dry_run=False):
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     if res.returncode != 0:
         raise RuntimeError(
-            f"sms-send zlyhal (rc={res.returncode}): {(res.stderr or res.stdout).strip()}"
+            f"sms-send failed (rc={res.returncode}): {(res.stderr or res.stdout).strip()}"
         )
     return res.stdout.strip()
 
@@ -113,14 +113,14 @@ def send_alert(recipient, message, dry_run=False):
 def main():
     syslog.openlog("e3372-gw")
     parser = argparse.ArgumentParser(
-        description="SMS notifikacie pri vypadku a obnove hlavnej brany OPNsense"
+        description="Send SMS notifications on OPNsense primary gateway outage and recovery"
     )
-    parser.add_argument("--primary-gw", default="WAN_GW", help="Nazov hlavnej brany (predvolene WAN_GW)")
-    parser.add_argument("--backup-gw", default="LTE_DHCP", help="Nazov zaloznej brany (predvolene LTE_DHCP)")
-    parser.add_argument("--confirm-sec", type=float, default=8.0, help="Pauza na potvrdenie zmeny stavu v s")
-    parser.add_argument("--max-per-day", type=int, default=10, help="Maximalny pocet SMS notifikacii za den")
-    parser.add_argument("--init", action="store_true", help="Len inicializovat stavovy subor bez odoslania SMS")
-    parser.add_argument("--dry-run", action="store_true", help="Vypisat SMS, ale neposielat a neukladat stav")
+    parser.add_argument("--primary-gw", default="WAN_GW", help="Primary gateway name (default: WAN_GW)")
+    parser.add_argument("--backup-gw", default="LTE_DHCP", help="Backup gateway name (default: LTE_DHCP)")
+    parser.add_argument("--confirm-sec", type=float, default=8.0, help="Confirmation delay in seconds before sending SMS (default: 8.0)")
+    parser.add_argument("--max-per-day", type=int, default=10, help="Maximum alert SMS per day (default: 10)")
+    parser.add_argument("--init", action="store_true", help="Initialize state file without sending SMS")
+    parser.add_argument("--dry-run", action="store_true", help="Print alert SMS without sending or saving state")
     args = parser.parse_args()
 
     lock_fd = os.open(LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
@@ -133,7 +133,7 @@ def main():
 
         gws = get_gateways_status()
         if args.primary_gw not in gws:
-            syslog.syslog(syslog.LOG_WARNING, f"Brana {args.primary_gw} nie je v gateways status")
+            syslog.syslog(syslog.LOG_WARNING, f"Gateway {args.primary_gw} not found in gateways status")
             return
 
         cur_state = classify_gw_state(gws[args.primary_gw])
@@ -155,7 +155,7 @@ def main():
                 save_state(new_state)
             syslog.syslog(
                 syslog.LOG_NOTICE,
-                f"Inicializovany stav {args.primary_gw}: {cur_state} ({cur_gw_addr or '-'})",
+                f"Initialized {args.primary_gw} state: {cur_state} ({cur_gw_addr or '-'})",
             )
             if args.init or args.dry_run:
                 print(f"INIT: {args.primary_gw}={cur_state} ({cur_gw_addr or '-'})")
@@ -193,7 +193,7 @@ def main():
             if confirmed_state != cur_state:
                 syslog.syslog(
                     syslog.LOG_NOTICE,
-                    f"Ignorovany kratky vykyv {args.primary_gw} ({prev_state} -> {cur_state} -> {confirmed_state})",
+                    f"Ignored brief flap on {args.primary_gw} ({prev_state} -> {cur_state} -> {confirmed_state})",
                 )
                 return
             cur_state = confirmed_state
@@ -205,17 +205,17 @@ def main():
 
         if cur_state == "down":
             backup_entry = gws.get(args.backup_gw)
-            backup_txt = backup_entry.get("status_translated", "?") if isinstance(backup_entry, dict) else "nezname"
-            msg = f"OPNsense: VYPADOK {args.primary_gw} (Antik) o {now_str}. Zaloha {args.backup_gw}: {backup_txt}."
+            backup_txt = backup_entry.get("status_translated", "?") if isinstance(backup_entry, dict) else "unknown"
+            msg = f"OPNsense: {args.primary_gw} DOWN at {now_str}. Backup {args.backup_gw}: {backup_txt}."
         else:
             prev_changed = float(state.get("changed_at", now_ts))
             dur = format_duration(now_ts - prev_changed)
-            msg = f"OPNsense: OBNOVA {args.primary_gw} (Antik) o {now_str} (vypadok {dur})."
+            msg = f"OPNsense: {args.primary_gw} UP at {now_str} (outage {dur})."
 
         if sms_count >= args.max_per_day:
             syslog.syslog(
                 syslog.LOG_WARNING,
-                f"Dosiahnuty denny limit {args.max_per_day} GW alertov, neodosielam: {msg}",
+                f"Daily alert limit ({args.max_per_day}) reached, skipping: {msg}",
             )
         else:
             out = send_alert(recipient, msg, dry_run=args.dry_run)
@@ -223,7 +223,7 @@ def main():
                 print(out)
                 return
             sms_count += 1
-            syslog.syslog(syslog.LOG_NOTICE, f"Odoslana GW notifikacia: {msg}")
+            syslog.syslog(syslog.LOG_NOTICE, f"Sent gateway alert: {msg}")
 
         if not args.dry_run:
             save_state(
@@ -247,6 +247,6 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        syslog.syslog(syslog.LOG_ERR, f"Chyba GW notifikacie: {exc}")
+        syslog.syslog(syslog.LOG_ERR, f"Gateway notify error: {exc}")
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)
