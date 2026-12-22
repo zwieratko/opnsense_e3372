@@ -1,0 +1,8 @@
+#!/bin/sh
+# OPNsense monitor hook: asynchronously notify via SMS when WAN_GW goes down or recovers.
+# Runs detached via daemon(8) so gateway failover is never delayed by serial/SMS I/O.
+
+if [ -x /usr/local/bin/e3372_gw_notify.py ]; then
+    /usr/sbin/daemon -f /usr/local/bin/e3372_gw_notify.py
+fi
+exit 0

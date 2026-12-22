@@ -1,7 +1,7 @@
 # Private / runtime configuration (never commit!)
 e3372_sms.json
 *local_sms.jsonl
-*sms_fwd_state.json
+*state.json
 *.jsonl
 config*.xml
 .deploy.env
