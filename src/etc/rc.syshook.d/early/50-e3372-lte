@@ -1,0 +1,8 @@
+#!/bin/sh
+# Early boot hook: establish Huawei E3372 LTE NCM data session before OPNsense runs dhclient on ue0.
+# Bounded wait + --soft-missing ensures boot is never blocked if the USB modem is unplugged.
+
+if [ -x /usr/local/bin/modem-lte-up ]; then
+    /usr/local/bin/modem-lte-up --wait-device 25 --wait-reg 25 --dial-timeout 15 --soft-missing || true
+fi
+exit 0

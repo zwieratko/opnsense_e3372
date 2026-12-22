@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/bin/lockf -t 30 /var/run/e3372_at.lock /usr/local/bin/e3372_lte_up.py "$@"
