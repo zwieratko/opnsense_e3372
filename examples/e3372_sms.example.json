@@ -1,5 +1,6 @@
 {
   "port": "/dev/cuaU0.0",
+  "apn": "internet",
   "forward_to": "+421900123456",
   "local_log_path": "/var/db/e3372_local_sms.jsonl",
   "max_chars": 160,
